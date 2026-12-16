@@ -673,7 +673,8 @@ target_include_directories(test-bert-norm PRIVATE src)
 # charsmap) normalizer for XLM-R-family Unigram models. Goldens from HF's own
 # Precompiled component; pins the printable-ASCII invariant and the \t/control
 # handling that "ASCII is untouched" would misstate.
-add_executable(test-spm-norm tests/test_spm_norm.cpp)
+# Also compare Unigram prefix traversal with the original substring lookup.
+add_executable(test-spm-norm tests/test_spm_norm.cpp src/tokenizer_spm.cpp)
 target_include_directories(test-spm-norm PRIVATE src)
 
 # Live (needs a GGUF): decoded-output A/B for the fireredpunc tokenizer fix.

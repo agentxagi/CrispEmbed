@@ -4,6 +4,30 @@ Lightweight, dependency-free text/image/audio embedding inference via ggml.
 Same philosophy as CrispASR: pure C/C++, GGUF models, quantisation,
 GPU-ready via ggml backends (CUDA/Metal/Vulkan), no Python at runtime.
 
+## Sequential cross-encoder inference
+
+Set `CRISPEMBED_RERANK_FAST=1` **before loading the reranker** to index
+SentencePiece Unigram vocabulary prefixes and read only the first encoder
+row for classification. Default off. No query cache, padding, truncation
+change or new GPU kernels. The vocabulary index adds host memory and
+one-time initialization work. In three fresh loads per arm the median
+RSS increase was about 12 MiB and initialization took about 0.3 s more.
+Disable the flag and reload to revert.
+
+BGE-reranker-v2-m3 Q8_0 on RTX 3060, same CUDA build, warm sequential
+HTTP service, seven alternating trials of 37 Markdown passages (796
+characters on average). Median service time fell from 1062 to 761 ms.
+The median sum of graph times was 659 vs 662 ms. Savings came from
+tokenization and readback (11,270 rows reduced to 37, 1024 floats each).
+All scores and rankings matched, including four mixed-length batches of
+20. Results depend on corpus and hardware. No end-to-end search measurement.
+
+Run `test-spm-norm` for model-free token parity and
+`python3 tests/bench_rerank_fast.py --help` for the offline float32
+comparison with a local model and Markdown corpus. Two other experiments
+on this sample, reducing the final dense block and merging quantized
+QKV, changed logits and were excluded.
+
 ## HANDOVER — OCR round N+4 (written 2026-08-07, after the round-N+3-consumption session)
 
 **Read before doing anything:** this section; the ~7 DONE board rows below

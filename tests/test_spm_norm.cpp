@@ -29,13 +29,17 @@
 // The accent row is the one to keep straight: BertNormalizer strips accents,
 // this charsmap does not. Two different normalizers, two different tables.
 //
-//   c++ -std=c++17 -O1 -Isrc tests/test_spm_norm.cpp -o /tmp/test-spm-norm
+//   c++ -std=c++17 -O1 -Isrc tests/test_spm_norm.cpp src/tokenizer_spm.cpp -o /tmp/test-spm-norm
 //   /tmp/test-spm-norm
 //
 // Exit 0 == every golden and every invariant matches.
 
 #include "core/clean_exit.h"
 #include "core/spm_norm.h"
+#include "tokenizer.h"
+
+#include <cstdlib>
+#include <random>
 
 #include <cctype>
 #include <cstdio>
@@ -199,6 +203,47 @@ static int crispembed_test_main() {
     return fails ? 1 : 0;
 }
 
+// Compare complete encodings with and without the optional Unigram index.
+static void check_tokens(const embed_tokens & reference, const embed_tokens & indexed) {
+    if (reference.ids != indexed.ids || reference.type_ids != indexed.type_ids ||
+        reference.attn_mask != indexed.attn_mask) {
+        std::fprintf(stderr, "Unigram segmentation mismatch\n");
+        std::exit(1);
+    }
+}
+
+static void check_piece_index() {
+    // Overlapping and duplicate pieces, a tied score, a UTF-8 prefix ending
+    // mid-character, optional byte fallback and pieces missing scores.
+    std::vector<std::string> vocab = {"<s>", "</s>", "<unk>", "<pad>", "▁", "a", "b", "ab",
+                                      "▁a", "abc", "ab", "é", "\xc3", "中文", "😊", "<0x21>", "..."};
+    std::vector<float> scores = {0, 0, 0, 0, -1, -1, -1, 0, -2, -9, -2, -1, 100};
+    SentencePieceTokenizer reference, indexed;
+    std::mt19937 rng(31415);
+    const std::vector<std::string> parts = {"", "a", "b", "abc", " ", "!", "é", "é", "中文", "😊", "…",
+                                            "Ａ", "\t", "\n", "ø", "👩‍💻", "▁", "ab", "?"};
+    for (int limit : {8, 128}) {
+        reference.load(vocab, scores, 0, 1, 2, 3, limit);
+        indexed.load(vocab, scores, 0, 1, 2, 3, limit);
+        check_tokens(reference.encode("abc!"), indexed.encode("abc!")); // stale index after reload
+        indexed.index_unigram_pieces();
+        for (bool normalize : {false, true}) {
+            reference.set_hf_normalize(normalize);
+            indexed.set_hf_normalize(normalize);
+            for (int i = 0; i < 500; ++i) {
+                std::string text;
+                for (int j = 0; j < i % 50; ++j) text += parts[rng() % parts.size()];
+                check_tokens(reference.encode(text), indexed.encode(text));
+                const auto & query = parts[i % parts.size()];
+                check_tokens(reference.encode_pair(query, text), indexed.encode_pair(query, text));
+            }
+        }
+        vocab.push_back("▁abc!");
+    }
+    std::puts("Unigram prefix index: 4000 encodings and reload checks passed");
+}
+
 int main() {
+    check_piece_index();
     core_util::clean_exit(crispembed_test_main());
 }
