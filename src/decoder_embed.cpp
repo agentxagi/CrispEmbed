@@ -2012,28 +2012,68 @@ static bool dec_build_prefix_cache(const dec_model & m, ggml_backend_t backend, 
     cache.n_kv_heads = n_kv_heads;
     cache.n_embd = H;
     cache.prefix_ids.assign(ids, ids + P);
-    cache.K.resize(m.n_layer);
-    cache.V.resize(m.n_layer);
-    const size_t kv_n = (size_t)head_dim * n_kv_heads * P;
-    for (int il = 0; il < m.n_layer; il++) {
-        char nm[24];
-        cache.K[il].resize(kv_n);
-        cache.V[il].resize(kv_n);
-        std::snprintf(nm, sizeof(nm), "kv_k_%d", il);
-        ggml_tensor * kt = ggml_graph_get_tensor(gf, nm);
-        std::snprintf(nm, sizeof(nm), "kv_v_%d", il);
-        ggml_tensor * vt = ggml_graph_get_tensor(gf, nm);
-        ggml_backend_tensor_get(kt, cache.K[il].data(), 0, kv_n * sizeof(float));
-        ggml_backend_tensor_get(vt, cache.V[il].data(), 0, kv_n * sizeof(float));
+    const bool use_gpu_cache = core_env::on("CRISPEMBED_DECODER_PREFIX_GPU") && !ggml_backend_is_cpu(backend);
+    if (use_gpu_cache) {
+        const size_t kv_meta = (size_t)(2 * m.n_layer + 4) * ggml_tensor_overhead();
+        cache.kv_ctx = ggml_init({ kv_meta, nullptr, true });
+        if (cache.kv_ctx) {
+            cache.gpu_K.resize(m.n_layer);
+            cache.gpu_V.resize(m.n_layer);
+            for (int il = 0; il < m.n_layer; il++) {
+                cache.gpu_K[il] = ggml_new_tensor_3d(cache.kv_ctx, GGML_TYPE_F32, head_dim, n_kv_heads, P);
+                cache.gpu_V[il] = ggml_new_tensor_3d(cache.kv_ctx, GGML_TYPE_F32, head_dim, n_kv_heads, P);
+            }
+            cache.kv_buf = ggml_backend_alloc_ctx_tensors(cache.kv_ctx, backend);
+            if (cache.kv_buf) {
+                for (int il = 0; il < m.n_layer; il++) {
+                    char nm[24];
+                    std::snprintf(nm, sizeof(nm), "kv_k_%d", il);
+                    ggml_backend_tensor_copy(ggml_graph_get_tensor(gf, nm), cache.gpu_K[il]);
+                    std::snprintf(nm, sizeof(nm), "kv_v_%d", il);
+                    ggml_backend_tensor_copy(ggml_graph_get_tensor(gf, nm), cache.gpu_V[il]);
+                }
+                cache.gpu_resident = true;
+            }
+        }
+        if (!cache.gpu_resident) {
+            if (cache.kv_buf) { ggml_backend_buffer_free(cache.kv_buf); cache.kv_buf = nullptr; }
+            if (cache.kv_ctx) { ggml_free(cache.kv_ctx); cache.kv_ctx = nullptr; }
+            cache.gpu_K.clear();
+            cache.gpu_V.clear();
+        }
     }
-    cache.prefix_hidden.resize((size_t)H * P);
-    ggml_tensor * ot = ggml_graph_get_tensor(gf, "prefix_out");
-    ggml_backend_tensor_get(ot, cache.prefix_hidden.data(), 0, (size_t)H * P * sizeof(float));
+    if (!cache.gpu_resident) {
+        cache.K.resize(m.n_layer);
+        cache.V.resize(m.n_layer);
+        const size_t kv_n = (size_t)head_dim * n_kv_heads * P;
+        for (int il = 0; il < m.n_layer; il++) {
+            char nm[24];
+            cache.K[il].resize(kv_n);
+            cache.V[il].resize(kv_n);
+            std::snprintf(nm, sizeof(nm), "kv_k_%d", il);
+            ggml_tensor * kt = ggml_graph_get_tensor(gf, nm);
+            std::snprintf(nm, sizeof(nm), "kv_v_%d", il);
+            ggml_tensor * vt = ggml_graph_get_tensor(gf, nm);
+            ggml_backend_tensor_get(kt, cache.K[il].data(), 0, kv_n * sizeof(float));
+            ggml_backend_tensor_get(vt, cache.V[il].data(), 0, kv_n * sizeof(float));
+        }
+    }
+    if (m.pooling_method == 1 || !cache.gpu_resident) {
+        cache.prefix_hidden.resize((size_t)H * P);
+        ggml_tensor * ot = ggml_graph_get_tensor(gf, "prefix_out");
+        ggml_backend_tensor_get(ot, cache.prefix_hidden.data(), 0, (size_t)H * P * sizeof(float));
+    }
 
     ggml_gallocr_free(ga);
     ggml_free(g);
     cache.valid = true;
     return true;
+}
+
+static int dec_suffix_bucket(int S) {
+    int b = 64;
+    while (b < S) b *= 2;
+    return b;
 }
 
 // Encode using the cached prefix: run only the S suffix tokens through a graph
@@ -2043,7 +2083,7 @@ static bool dec_build_prefix_cache(const dec_model & m, ggml_backend_t backend, 
 // empty so the caller can fall back to the full path.
 static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t backend, const embed_tokens & tokens,
                                             int n_threads, ggml_backend_sched_t sched,
-                                            std::vector<uint8_t> * compute_meta, const dec_prefix_cache & cache) {
+                                            std::vector<uint8_t> * compute_meta, dec_prefix_cache & cache) {
     (void)backend;
     const int H = m.n_embd;
     const int n_heads = m.n_head;
@@ -2116,23 +2156,34 @@ static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t 
     // Marking them set_output as well as set_input keeps each in a dedicated,
     // non-reused buffer — same mechanism that lets the build graph read back
     // its per-layer K/V snapshots intact.
-    std::vector<ggml_tensor *> pk(m.n_layer), pv(m.n_layer);
-    for (int il = 0; il < m.n_layer; il++) {
-        char nm[24];
-        pk[il] = ggml_new_tensor_3d(g, GGML_TYPE_F32, head_dim, n_kv_heads, P);
-        std::snprintf(nm, sizeof(nm), "pk_%d", il);
-        ggml_set_name(pk[il], nm);
-        ggml_set_input(pk[il]);
-        ggml_set_output(pk[il]);
-        pv[il] = ggml_new_tensor_3d(g, GGML_TYPE_F32, head_dim, n_kv_heads, P);
-        std::snprintf(nm, sizeof(nm), "pv_%d", il);
-        ggml_set_name(pv[il], nm);
-        ggml_set_input(pv[il]);
-        ggml_set_output(pv[il]);
+    std::vector<ggml_tensor *> pk, pv;
+    ggml_tensor ** pk_ptr = nullptr;
+    ggml_tensor ** pv_ptr = nullptr;
+    if (cache.gpu_resident) {
+        pk_ptr = cache.gpu_K.data();
+        pv_ptr = cache.gpu_V.data();
+    } else {
+        pk.resize(m.n_layer);
+        pv.resize(m.n_layer);
+        for (int il = 0; il < m.n_layer; il++) {
+            char nm[24];
+            pk[il] = ggml_new_tensor_3d(g, GGML_TYPE_F32, head_dim, n_kv_heads, P);
+            std::snprintf(nm, sizeof(nm), "pk_%d", il);
+            ggml_set_name(pk[il], nm);
+            ggml_set_input(pk[il]);
+            ggml_set_output(pk[il]);
+            pv[il] = ggml_new_tensor_3d(g, GGML_TYPE_F32, head_dim, n_kv_heads, P);
+            std::snprintf(nm, sizeof(nm), "pv_%d", il);
+            ggml_set_name(pv[il], nm);
+            ggml_set_input(pv[il]);
+            ggml_set_output(pv[il]);
+        }
+        pk_ptr = pk.data();
+        pv_ptr = pv.data();
     }
 
     ggml_tensor * out = dec_build_layer_stack(g, m, cur, pos, fa_mask, ones_h, ones_hd, head_dim, n_heads, n_kv_heads,
-                                              q_dim, S, pk.data(), pv.data(), /*mark_kv_out=*/false);
+                                              q_dim, S, pk_ptr, pv_ptr, /*mark_kv_out=*/false);
     ggml_set_name(out, "decoder_out");
     ggml_set_output(out);
     ggml_build_forward_expand(gf, out);
@@ -2144,10 +2195,52 @@ static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t 
         pos_data[s] = P + s;
     }
 
-    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_t ga = nullptr;
+    bool owns_ga = false;
+    if (cache.gpu_resident) {
+        const int S_bucket = dec_suffix_bucket(S);
+        if (!cache.suffix_ga) {
+            cache.suffix_ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        }
+        if (cache.suffix_ga && cache.suffix_ga_S < S_bucket) {
+            std::vector<uint8_t> r_meta(meta_sz);
+            ggml_context * rg = ggml_init({ r_meta.size(), r_meta.data(), true });
+            ggml_cgraph * rgf = ggml_new_graph_custom(rg, graph_size, false);
+            ggml_tensor * r_ids = ggml_new_tensor_1d(rg, GGML_TYPE_I32, S_bucket);
+            ggml_set_input(r_ids);
+            ggml_tensor * r_cur = ggml_get_rows(rg, m.token_embd, r_ids);
+            if (m.embed_scale != 1.0f) r_cur = ggml_scale(rg, r_cur, m.embed_scale);
+            ggml_tensor * r_oh = nullptr, * r_ohd = nullptr;
+            if (m.gemma_norm) {
+                r_oh = ggml_new_tensor_1d(rg, GGML_TYPE_F32, H);
+                ggml_set_input(r_oh);
+                if (m.layers[0].q_norm_w) {
+                    r_ohd = ggml_new_tensor_1d(rg, GGML_TYPE_F32, head_dim);
+                    ggml_set_input(r_ohd);
+                }
+            }
+            ggml_tensor * r_pos = ggml_new_tensor_1d(rg, GGML_TYPE_I32, S_bucket);
+            ggml_set_input(r_pos);
+            ggml_tensor * r_mask = ggml_new_tensor_2d(rg, GGML_TYPE_F16, P + S_bucket, S_bucket);
+            ggml_set_input(r_mask);
+            ggml_tensor * r_out = dec_build_layer_stack(rg, m, r_cur, r_pos, r_mask, r_oh, r_ohd, head_dim, n_heads,
+                                                        n_kv_heads, q_dim, S_bucket, cache.gpu_K.data(),
+                                                        cache.gpu_V.data(), /*mark_kv_out=*/false);
+            ggml_set_output(r_out);
+            ggml_build_forward_expand(rgf, r_out);
+            if (ggml_gallocr_reserve(cache.suffix_ga, rgf)) {
+                cache.suffix_ga_S = S_bucket;
+            }
+            ggml_free(rg);
+        }
+        ga = cache.suffix_ga;
+    } else {
+        ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        owns_ga = true;
+    }
     if (!ga || !ggml_gallocr_alloc_graph(ga, gf)) {
         fprintf(stderr, "decoder_prefix_cache: suffix gallocr alloc failed\n");
-        if (ga) ggml_gallocr_free(ga);
+        if (owns_ga && ga) ggml_gallocr_free(ga);
         ggml_free(g);
         return {};
     }
@@ -2164,14 +2257,16 @@ static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t 
         }
         ggml_backend_tensor_set(ggml_graph_get_tensor(gf, "attn_mask"), md.data(), 0, md.size() * sizeof(ggml_fp16_t));
     }
-    for (int il = 0; il < m.n_layer; il++) {
-        char nm[24];
-        std::snprintf(nm, sizeof(nm), "pk_%d", il);
-        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, nm), cache.K[il].data(), 0,
-                                cache.K[il].size() * sizeof(float));
-        std::snprintf(nm, sizeof(nm), "pv_%d", il);
-        ggml_backend_tensor_set(ggml_graph_get_tensor(gf, nm), cache.V[il].data(), 0,
-                                cache.V[il].size() * sizeof(float));
+    if (!cache.gpu_resident) {
+        for (int il = 0; il < m.n_layer; il++) {
+            char nm[24];
+            std::snprintf(nm, sizeof(nm), "pk_%d", il);
+            ggml_backend_tensor_set(ggml_graph_get_tensor(gf, nm), cache.K[il].data(), 0,
+                                    cache.K[il].size() * sizeof(float));
+            std::snprintf(nm, sizeof(nm), "pv_%d", il);
+            ggml_backend_tensor_set(ggml_graph_get_tensor(gf, nm), cache.V[il].data(), 0,
+                                    cache.V[il].size() * sizeof(float));
+        }
     }
     if (m.gemma_norm) {
         std::vector<float> ones(H, 1.0f);
@@ -2183,13 +2278,32 @@ static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t 
     }
     ggml_backend_graph_compute(backend, gf);
 
-    // Read suffix hidden [H, S]
-    std::vector<float> suf_hidden((size_t)H * S);
+    // Read suffix hidden [H, S] (or just the single last row for last-token pooling under GPU cache)
     ggml_tensor * ot = ggml_graph_get_tensor(gf, "decoder_out");
-    ggml_backend_tensor_get(ot, suf_hidden.data(), 0, (size_t)H * S * sizeof(float));
-    ggml_gallocr_free(ga);
+    std::vector<float> suf_hidden;
+    std::vector<float> pooled(H, 0.0f);
+    bool pooled_done = false;
+    if (cache.gpu_resident && m.pooling_method != 1) {
+        int last_t = 0;
+        for (int t = T - 1; t >= 0; t--) {
+            if (tokens.attn_mask[t]) {
+                last_t = t;
+                break;
+            }
+        }
+        if (last_t >= P) {
+            ggml_backend_tensor_get(ot, pooled.data(), (size_t)(last_t - P) * H * sizeof(float),
+                                    (size_t)H * sizeof(float));
+            pooled_done = true;
+        }
+    }
+    if (!pooled_done) {
+        suf_hidden.resize((size_t)H * S);
+        ggml_backend_tensor_get(ot, suf_hidden.data(), 0, (size_t)H * S * sizeof(float));
+    }
+    if (owns_ga) ggml_gallocr_free(ga);
     ggml_free(g);
-    if (core_env::on("CRISPEMBED_DECODER_PREFIX_DEBUG")) {
+    if (!pooled_done && core_env::on("CRISPEMBED_DECODER_PREFIX_DEBUG")) {
         double s0 = 0, sl = 0;
         for (int i = 0; i < H; i++)
             sl += (double)suf_hidden[(size_t)(S - 1) * H + i] * suf_hidden[(size_t)(S - 1) * H + i];
@@ -2197,14 +2311,14 @@ static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t 
         fprintf(stderr, "  [suffix] P=%d S=%d |suf_row0|=%.3f |suf_last|=%.3f |pk0|=%.3f\n", P, S, sqrt(s0), sqrt(sl),
                 [&] {
                     double s = 0;
-                    for (float x : cache.K[0]) s += (double)x * x;
+                    if (!cache.K.empty())
+                        for (float x : cache.K[0]) s += (double)x * x;
                     return sqrt(s);
                 }());
     }
 
     // --- Pool (mirrors decoder_encode_tokens over [prefix | suffix]) ---
-    std::vector<float> pooled(H, 0.0f);
-    if (m.pooling_method == 1) {
+    if (!pooled_done && m.pooling_method == 1) {
         // Mean pooling over valid prefix + suffix tokens.
         int n_valid = 0;
         for (int t = 0; t < P; t++) {
@@ -2223,7 +2337,7 @@ static std::vector<float> dec_encode_suffix(const dec_model & m, ggml_backend_t 
             const float inv = 1.0f / (float)n_valid;
             for (int i = 0; i < H; i++) pooled[i] *= inv;
         }
-    } else {
+    } else if (!pooled_done) {
         // Last-token pooling: last valid token overall (suffix is non-empty).
         int last_t = T - 1;
         for (int t = T - 1; t >= 0; t--) {

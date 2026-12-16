@@ -390,7 +390,7 @@ operator candidate has no decoded-quality or release qualification.
 
 <!-- BEGIN GENERATED: tools/list_env_vars.py -->
 
-531 `CRISPEMBED_*` variables and 227 non-prefixed variables. Kind: `on` = `core_env::on` (default off), `off` = `core_env::explicitly_off` (default on, `=0` opts out), `presence` = raw `getenv(X)` truth test (forbidden: `tests/test_env_vars_documented.py` fails on one), `value` = value read via getenv/os.environ, `set` = written by the CLI/orchestrator. Hint = nearest source comment (may be empty).
+538 `CRISPEMBED_*` variables and 227 non-prefixed variables. Kind: `on` = `core_env::on` (default off), `off` = `core_env::explicitly_off` (default on, `=0` opts out), `presence` = raw `getenv(X)` truth test (forbidden: `tests/test_env_vars_documented.py` fails on one), `value` = value read via getenv/os.environ, `set` = written by the CLI/orchestrator. Hint = nearest source comment (may be empty).
 
 ### CLI / server / examples
 
@@ -505,6 +505,7 @@ operator candidate has no decoded-quality or release qualification.
 | `CRISPEMBED_EMBED_RAW_NORM` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` | uniform scale error is invisible to cosine parity. Print it on request — same lever as CRISPEMBED_DECODER_EMBED_RAW_NORM on the decoder path. |
 | `CRISPEMBED_ENCODER_4D` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_ENCODER_4D_GROUP` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
+| `CRISPEMBED_ENCODER_FA_F32` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_ENCODER_NO_SWA` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_ENCODER_PACKED` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_ENCODER_PACK_MAXTOK` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
@@ -526,6 +527,8 @@ operator candidate has no decoded-quality or release qualification.
 | `CRISPEMBED_RERANK_BATCH_MASKED` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_BATCH_MIN_DOCS` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_FAST` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
+| `CRISPEMBED_RERANK_PACKED` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
+| `CRISPEMBED_RERANK_PACK_MAXTOK` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_POOLER_GELU_ERF` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_SERVER_LEGACY_JSON` | value | unset | value | tuning / config | `src/core/json.h` |  |
 | `CRISPEMBED_SHARED_GPU_BACKEND` | on | off | bool | default-off experimental / opt-in | `src/core/gpu_backend_pref.h` |  |
@@ -556,6 +559,7 @@ operator candidate has no decoded-quality or release qualification.
 | `CRISPEMBED_DECODER_EMBED_BENCH` | on | off | bool | debug | `src/decoder_embed.cpp` |  |
 | `CRISPEMBED_DECODER_EMBED_RAW_NORM` | on | off | bool | default-off experimental / opt-in | `src/decoder_embed.cpp` | caller can see (the returned vector is unit-length by contract), so a uniform scale error is invisible to cosine parity. Print it on request. |
 | `CRISPEMBED_DECODER_PREFIX_DEBUG` | on | off | bool | debug | `src/decoder_embed.cpp` |  |
+| `CRISPEMBED_DECODER_PREFIX_GPU` | on | off | bool | default-off experimental / opt-in | `src/decoder_embed.cpp` |  |
 | `CRISPEMBED_DUMP_LAYERS` | on | off | bool | debug | `src/crispembed.cpp`, `src/decoder_embed.cpp` |  |
 | `CRISPEMBED_DUMP_LAYERS_GGUF` | value | unset | value | debug | `src/crispembed.cpp`, `src/decoder_embed.cpp` | tools/dump_encoder_reference.py: emb_ln_out == HF hidden_states[0], layer_i == HF hidden_states[i+1]. |
 | `CRISPEMBED_SKIP_DEEPSTACK` | on | off | bool | default-off experimental / opt-in | `src/decoder_embed.cpp` | splice + 3D MRoPE. If parity improves with DEEPSTACK_OFF=1, the bug is in the deepstack hook; otherwise look at splice / MRoPE. |
@@ -1268,6 +1272,14 @@ operator candidate has no decoded-quality or release qualification.
 | Variable | Kind | Default | Type | Status | Where | Hint |
 |---|---|---|---|---|---|---|
 | `CRISPEMBED_PPFN_BENCH` | on | off | bool | debug | `src/ppformulanet_ocr.cpp` |  |
+
+### pplx_contextual
+
+| Variable | Kind | Default | Type | Status | Where | Hint |
+|---|---|---|---|---|---|---|
+| `CRISPEMBED_PPLX_CTX_FA` | on | off | bool | default-off experimental / opt-in | `src/pplx_contextual.cpp` |  |
+| `CRISPEMBED_PPLX_CTX_FAST` | on | off | bool | default-off experimental / opt-in | `src/pplx_contextual.cpp` |  |
+| `CRISPEMBED_PPLX_CTX_FA_F32` | on | off | bool | default-off experimental / opt-in | `src/pplx_contextual.cpp` |  |
 
 ### pplx_decider
 

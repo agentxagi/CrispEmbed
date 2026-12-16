@@ -3,6 +3,7 @@
 #include "core/gguf_loader.h"
 #include "tokenizer.h"
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 
 #include <map>
@@ -136,13 +137,45 @@ struct dec_prefix_cache {
     std::vector<float> prefix_hidden;
     bool valid = false;
 
+    // Optional GPU-resident prefix KV cache + persistent suffix allocator
+    // (CRISPEMBED_DECODER_PREFIX_GPU=1): avoids per-call cudaMalloc/cudaFree
+    // and 2*n_layer CPU->GPU KV copies on every suffix hit.
+    bool gpu_resident = false;
+    ggml_context * kv_ctx = nullptr;
+    ggml_backend_buffer_t kv_buf = nullptr;
+    std::vector<ggml_tensor *> gpu_K;
+    std::vector<ggml_tensor *> gpu_V;
+    ggml_gallocr_t suffix_ga = nullptr;
+    int suffix_ga_S = 0;
+
+    dec_prefix_cache() = default;
+    dec_prefix_cache(const dec_prefix_cache &) = delete;
+    dec_prefix_cache & operator=(const dec_prefix_cache &) = delete;
+    ~dec_prefix_cache() { clear(); }
+
     void clear() {
         valid = false;
+        gpu_resident = false;
         P = 0;
         prefix_ids.clear();
         K.clear();
         V.clear();
         prefix_hidden.clear();
+        gpu_K.clear();
+        gpu_V.clear();
+        if (suffix_ga) {
+            ggml_gallocr_free(suffix_ga);
+            suffix_ga = nullptr;
+        }
+        suffix_ga_S = 0;
+        if (kv_buf) {
+            ggml_backend_buffer_free(kv_buf);
+            kv_buf = nullptr;
+        }
+        if (kv_ctx) {
+            ggml_free(kv_ctx);
+            kv_ctx = nullptr;
+        }
     }
 };
 

@@ -272,6 +272,7 @@ struct crispembed_context {
     SentencePieceTokenizer sp_tokenizer;
     BPETokenizer bpe_tokenizer;
     bool fast_rerank = false;
+    bool encoder_fa_f32 = false;
     bool use_sentencepiece = false;
     bool use_bpe = false;
     core_gguf::WeightLoad wl;
@@ -915,6 +916,7 @@ static bool load_model(crispembed_context * ctx, const char * path, gguf_context
     m.has_colbert = m.colbert_linear_w != nullptr;
     if (m.has_sparse) fprintf(stderr, "crispembed: sparse head loaded\n");
     if (m.has_colbert) fprintf(stderr, "crispembed: colbert head loaded (dim=%d)\n", m.colbert_dim);
+    ctx->encoder_fa_f32 = core_env::on("CRISPEMBED_ENCODER_FA_F32");
     if (m.is_reranker) {
         ctx->fast_rerank = core_env::on("CRISPEMBED_RERANK_FAST");
         if (ctx->fast_rerank && ctx->use_sentencepiece) ctx->sp_tokenizer.index_unigram_pieces();
@@ -1369,6 +1371,9 @@ static ggml_cgraph * build_encoder_graph(crispembed_context * ctx, int T, int B 
             else
                 attn_mask = rel_pos_bias; // global / MPNet / none
             attn = ggml_flash_attn_ext(gctx, Q, K, V, attn_mask, scale, 0.0f, 0.0f);
+            if (ctx->encoder_fa_f32) {
+                ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+            }
             // Result: [hd, nh, T, B] → reshape to [H, T*B]
             attn = ggml_reshape_2d(gctx, attn, H, TB);
         }
@@ -2318,7 +2323,8 @@ static std::vector<float> run_encoder_raw(crispembed_context * ctx, const embed_
     int & reserved = (mode == 1) ? ctx->reserved_T_sparse : (mode == 2) ? ctx->reserved_T_colbert : ctx->reserved_T;
     debug_encode_stage("run_encoder_raw:start", T, 1, mode);
 
-    if (reserved != T_bucket) {
+    const bool need_reserve = ctx->fast_rerank ? (reserved < T_bucket) : (reserved != T_bucket);
+    if (need_reserve) {
         debug_encode_stage("run_encoder_raw:reserve-build", T_bucket, 1, mode);
         ggml_cgraph * measure_gf = build_encoder_graph(ctx, T_bucket, 1, mode);
         debug_encode_stage("run_encoder_raw:reserve", T_bucket, 1, mode);
@@ -3952,15 +3958,194 @@ static std::vector<std::vector<float>> run_encoder_cls_group(
 
     ggml_tensor * out = graph_tensor_or_log(gf, "encoder_out");
     if (!out) return {};
-    std::vector<float> out_buf((size_t)H * TB);
-    ggml_backend_tensor_get(out, out_buf.data(), 0, (size_t)H * TB * sizeof(float));
-
     std::vector<std::vector<float>> cls(B);
-    for (int b = 0; b < B; b++) {
-        const float * slab = out_buf.data() + (size_t)b * T_max * H;
-        cls[b].assign(slab, slab + H);
+    if (ctx->fast_rerank) {
+        for (int b = 0; b < B; b++) {
+            cls[b].resize((size_t)H);
+            ggml_backend_tensor_get(out, cls[b].data(), (size_t)b * T_max * H * sizeof(float),
+                                    (size_t)H * sizeof(float));
+        }
+    } else {
+        std::vector<float> out_buf((size_t)H * TB);
+        ggml_backend_tensor_get(out, out_buf.data(), 0, (size_t)H * TB * sizeof(float));
+        for (int b = 0; b < B; b++) {
+            const float * slab = out_buf.data() + (size_t)b * T_max * H;
+            cls[b].assign(slab, slab + H);
+        }
     }
     return cls;
+}
+
+static bool rerank_packed_enabled(const crispembed_context * ctx) {
+    if (!ctx || ctx->is_decoder) return false;
+    if (!ctx->model.is_reranker) return false;
+    if (ctx->model.rel_attn_bias || ctx->model.rel_embd || ctx->use_rope) return false;
+    return core_env::on("CRISPEMBED_RERANK_PACKED");
+}
+
+static int rerank_pack_maxtok(void) {
+    if (const char * v = core_env::value("CRISPEMBED_RERANK_PACK_MAXTOK")) {
+        const int n = std::atoi(v);
+        if (n > 0) return n;
+    }
+    return 2048;
+}
+
+static std::vector<std::vector<float>> run_encoder_cls_packed(
+        crispembed_context * ctx, const std::vector<embed_tokens> & group) {
+    const auto & hp = ctx->model.hparams;
+    const int B = (int)group.size();
+    const int H = hp.n_embd;
+    std::vector<int> seg_start(B), seg_len(B);
+    int T_total = 0;
+    for (int b = 0; b < B; b++) {
+        seg_start[b] = T_total;
+        seg_len[b] = (int)group[b].ids.size();
+        T_total += seg_len[b];
+    }
+    if (B == 0 || T_total == 0) return {};
+
+    int T_bucket = bucket_seq_len(T_total);
+    if (ctx->reserved_T_packed < T_bucket) {
+        ggml_cgraph * measure_gf = build_encoder_graph(ctx, T_bucket, 1, 0, /*packed_mask=*/true);
+        ggml_backend_sched_reserve(ctx->sched, measure_gf);
+        ctx->reserved_T_packed = T_bucket;
+    }
+
+    ggml_cgraph * gf = build_encoder_graph(ctx, T_total, 1, 0, /*packed_mask=*/true);
+    ggml_backend_sched_reset(ctx->sched);
+    if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
+        fprintf(stderr, "crispembed: rerank packed graph alloc failed (B=%d, T=%d)\n", B, T_total);
+        return {};
+    }
+
+    std::vector<int32_t> tok_data(T_total), pos_data(T_total);
+    for (int b = 0; b < B; b++) {
+        for (int t = 0; t < seg_len[b]; t++) {
+            tok_data[seg_start[b] + t] = group[b].ids[t];
+            pos_data[seg_start[b] + t] = t + ctx->pos_offset;
+        }
+    }
+    ggml_tensor * tok_ids = graph_tensor_or_log(gf, "tok_ids");
+    if (!tok_ids) return {};
+    ggml_backend_tensor_set(tok_ids, tok_data.data(), 0, (size_t)T_total * sizeof(int32_t));
+
+    if (ctx->model.pos_embd) {
+        ggml_tensor * pos_ids = graph_tensor_or_log(gf, "pos_ids");
+        if (!pos_ids) return {};
+        ggml_backend_tensor_set(pos_ids, pos_data.data(), 0, (size_t)T_total * sizeof(int32_t));
+    }
+
+    if (ctx->model.type_embd) {
+        std::vector<int32_t> type_data(T_total, 0);
+        for (int b = 0; b < B; b++) {
+            const auto & tids = group[b].type_ids;
+            for (int t = 0; t < seg_len[b] && t < (int)tids.size(); t++) {
+                type_data[seg_start[b] + t] = tids[t];
+            }
+        }
+        ggml_tensor * type_ids = graph_tensor_or_log(gf, "type_ids");
+        if (!type_ids) return {};
+        ggml_backend_tensor_set(type_ids, type_data.data(), 0, (size_t)T_total * sizeof(int32_t));
+    }
+
+    ggml_tensor * seg_mask = graph_tensor_or_log(gf, "seg_mask");
+    if (!seg_mask) return {};
+    const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t ninf_f16 = ggml_fp32_to_fp16(-INFINITY);
+    std::vector<ggml_fp16_t> mask_data((size_t)T_total * T_total, ninf_f16);
+    for (int b = 0; b < B; b++) {
+        const int s = seg_start[b], e = s + seg_len[b];
+        for (int i = s; i < e; i++) {
+            ggml_fp16_t * row = mask_data.data() + (size_t)i * T_total;
+            for (int j = s; j < e; j++) row[j] = zero_f16;
+        }
+    }
+    ggml_backend_tensor_set(seg_mask, mask_data.data(), 0, mask_data.size() * sizeof(ggml_fp16_t));
+
+    if (!sched_graph_compute(ctx->sched, gf, ctx->n_threads)) {
+        fprintf(stderr, "crispembed: rerank packed compute failed\n");
+        return {};
+    }
+
+    ggml_tensor * out = graph_tensor_or_log(gf, "encoder_out");
+    if (!out) return {};
+    std::vector<std::vector<float>> cls(B);
+    for (int b = 0; b < B; b++) {
+        cls[b].resize((size_t)H);
+        ggml_backend_tensor_get(out, cls[b].data(), (size_t)seg_start[b] * H * sizeof(float),
+                                (size_t)H * sizeof(float));
+    }
+    return cls;
+}
+
+static int rerank_scored_packed(crispembed_context * ctx, const char * query,
+                                const char ** documents, int n_docs, float * out_scores) {
+    std::vector<embed_tokens> toks((size_t)n_docs);
+    std::vector<int> pendentes;
+    pendentes.reserve(n_docs);
+
+    for (int d = 0; d < n_docs; d++) {
+        out_scores[d] = 0.0f;
+        if (!documents[d]) continue;
+        embed_tokens t;
+        if (ctx->use_bpe)
+            t = ctx->bpe_tokenizer.encode_pair(query, documents[d]);
+        else if (ctx->use_sentencepiece)
+            t = ctx->sp_tokenizer.encode_pair(query, documents[d]);
+        else
+            t = ctx->wp_tokenizer.encode_pair(query, documents[d]);
+        int T = 0;
+        for (int i = (int)t.attn_mask.size() - 1; i >= 0; i--) {
+            if (t.attn_mask[i]) { T = i + 1; break; }
+        }
+        if (T == 0) continue;
+        t.ids.resize(T);
+        t.type_ids.resize(T);
+        t.attn_mask.resize(T);
+        toks[d] = std::move(t);
+        pendentes.push_back(d);
+    }
+
+    std::sort(pendentes.begin(), pendentes.end(), [&](int a, int b) {
+        return toks[a].ids.size() < toks[b].ids.size();
+    });
+
+    const int maxtok = rerank_pack_maxtok();
+    size_t i = 0;
+    while (i < pendentes.size()) {
+        int acc = 0;
+        size_t j = i;
+        while (j < pendentes.size()) {
+            const int len = (int)toks[pendentes[j]].ids.size();
+            if (j > i && acc + len > maxtok) break;
+            acc += len;
+            j++;
+        }
+        if (j - i == 1) {
+            const int d = pendentes[i];
+            std::vector<float> raw = run_encoder_raw(ctx, toks[d], 0, nullptr, ctx->fast_rerank);
+            out_scores[d] = raw.empty() ? 0.0f : crispembed_apply_classifier(ctx, raw.data());
+        } else {
+            std::vector<embed_tokens> lote;
+            lote.reserve(j - i);
+            for (size_t k = i; k < j; k++) lote.push_back(toks[pendentes[k]]);
+            std::vector<std::vector<float>> cls = run_encoder_cls_packed(ctx, lote);
+            if (cls.size() != lote.size()) {
+                for (size_t k = i; k < j; k++) {
+                    const int d = pendentes[k];
+                    std::vector<float> raw = run_encoder_raw(ctx, toks[d], 0, nullptr, ctx->fast_rerank);
+                    out_scores[d] = raw.empty() ? 0.0f : crispembed_apply_classifier(ctx, raw.data());
+                }
+            } else {
+                for (size_t k = i; k < j; k++) {
+                    out_scores[pendentes[k]] = crispembed_apply_classifier(ctx, cls[k - i].data());
+                }
+            }
+        }
+        i = j;
+    }
+    return n_docs;
 }
 
 static int rerank_scored_batched(crispembed_context * ctx, const char * query,
@@ -4035,6 +4220,9 @@ extern "C" int crispembed_rerank_batch(crispembed_context * ctx, const char * qu
     // ContextPooler: mxbai-rerank), so the duplicate was live on the server's
     // /rerank endpoint. Removed; there is nothing to warm here.
 
+    if (rerank_packed_enabled(ctx) && n_docs >= 2) {
+        return rerank_scored_packed(ctx, query, documents, n_docs, out_scores);
+    }
     int min_docs = 16;
     if (const char * v = core_env::value("CRISPEMBED_RERANK_BATCH_MIN_DOCS")) {
         const int n = std::atoi(v);
