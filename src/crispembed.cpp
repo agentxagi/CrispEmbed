@@ -271,6 +271,7 @@ struct crispembed_context {
     WordPieceTokenizer wp_tokenizer;
     SentencePieceTokenizer sp_tokenizer;
     BPETokenizer bpe_tokenizer;
+    bool fast_rerank = false;
     bool use_sentencepiece = false;
     bool use_bpe = false;
     core_gguf::WeightLoad wl;
@@ -915,6 +916,8 @@ static bool load_model(crispembed_context * ctx, const char * path, gguf_context
     if (m.has_sparse) fprintf(stderr, "crispembed: sparse head loaded\n");
     if (m.has_colbert) fprintf(stderr, "crispembed: colbert head loaded (dim=%d)\n", m.colbert_dim);
     if (m.is_reranker) {
+        ctx->fast_rerank = core_env::on("CRISPEMBED_RERANK_FAST");
+        if (ctx->fast_rerank && ctx->use_sentencepiece) ctx->sp_tokenizer.index_unigram_pieces();
         const char * desc = m.classifier_2layer ? (m.classifier_ln_w ? "2-layer+LN" : "2-layer") : "1-layer";
         const char * act = m.classifier_dense_gelu ? "gelu" : "tanh";
         fprintf(stderr, "crispembed: classifier head loaded (reranker=%s, act=%s)\n", desc, act);
@@ -2304,10 +2307,10 @@ static std::vector<std::vector<float>> encode_tokens_batch(crispembed_context * 
 // Sparse / ColBERT / Reranker helpers (single-text, encoder models only)
 // ---------------------------------------------------------------------------
 
-// Run the encoder for a single embed_tokens, returning raw [H * T] output.
+// Run the encoder for one sequence. Only reranking can request the first row alone.
 // Handles scheduler reservation using a separate bucket tracking field.
 static std::vector<float> run_encoder_raw(crispembed_context * ctx, const embed_tokens & tokens, int mode,
-                                          int * out_T) {
+                                          int * out_T, bool cls_only = false) {
     const int T = (int)tokens.ids.size();
     if (out_T) *out_T = T;
 
@@ -2451,8 +2454,10 @@ static std::vector<float> run_encoder_raw(crispembed_context * ctx, const embed_
 
     // Output dims: mode=1 → [1,T], mode=2 → [colbert_dim,T], mode=0 → [H,T]
     int out_rows = (int)out->ne[0];
-    std::vector<float> buf(out_rows * T);
-    ggml_backend_tensor_get(out, buf.data(), 0, out_rows * T * sizeof(float));
+    // The cross-encoder classifier consumes only token zero. Keep the
+    // full attention graph but copy just that row from device to host.
+    std::vector<float> buf(out_rows * (cls_only ? 1 : T));
+    ggml_backend_tensor_get(out, buf.data(), 0, buf.size() * sizeof(float));
     return buf;
 }
 
@@ -3698,7 +3703,7 @@ extern "C" const char * crispembed_token_bytes(const crispembed_context * ctx, i
 // ---------------------------------------------------------------------------
 
 // Forward declaration — defined below, shared by single + batch rerank.
-static float crispembed_apply_classifier(crispembed_context * ctx, const float * encoder_out, int T);
+static float crispembed_apply_classifier(crispembed_context * ctx, const float * cls_vec);
 
 extern "C" float crispembed_rerank(crispembed_context * ctx, const char * query, const char * document) {
     if (!ctx || !query || !document || !ctx->model.is_reranker || ctx->is_decoder) return 0.0f;
@@ -3725,18 +3730,16 @@ extern "C" float crispembed_rerank(crispembed_context * ctx, const char * query,
     tokens.type_ids.resize(T);
     tokens.attn_mask.resize(T);
 
-    int raw_T = 0;
-    std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, &raw_T);
+    std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, nullptr, ctx->fast_rerank);
     if (raw.empty()) return 0.0f;
 
-    return crispembed_apply_classifier(ctx, raw.data(), raw_T);
+    return crispembed_apply_classifier(ctx, raw.data());
 }
 
 // Apply classifier head to CLS vector (shared between single + batch rerank).
 // Uses cached weights to avoid GPU→CPU transfer per call.
-static float crispembed_apply_classifier(crispembed_context * ctx, const float * encoder_out, int T) {
+static float crispembed_apply_classifier(crispembed_context * ctx, const float * cls_vec) {
     const int H = ctx->model.hparams.n_embd;
-    const float * cls_vec = encoder_out; // first H floats = token 0
 
     // Cache classifier weights on first call (avoids 4MB transfer per rerank)
     if (!ctx->rerank_cache_valid) {
@@ -4003,16 +4006,14 @@ static int rerank_scored_batched(crispembed_context * ctx, const char * query,
         if (cls.size() != lote.size()) {
             for (size_t k = i; k < fim; k++) {
                 const int d = pendentes[k];
-                int raw_T = 0;
-                std::vector<float> raw = run_encoder_raw(ctx, toks[d], 0, &raw_T);
-                out_scores[d] = raw.empty() ? 0.0f : crispembed_apply_classifier(ctx, raw.data(), raw_T);
+                std::vector<float> raw = run_encoder_raw(ctx, toks[d], 0, nullptr, ctx->fast_rerank);
+                out_scores[d] = raw.empty() ? 0.0f : crispembed_apply_classifier(ctx, raw.data());
             }
             continue;
         }
         for (size_t k = i; k < fim; k++) {
             const int d = pendentes[k];
-            out_scores[d] = crispembed_apply_classifier(ctx, cls[k - i].data(),
-                                                        (int)toks[d].ids.size());
+            out_scores[d] = crispembed_apply_classifier(ctx, cls[k - i].data());
         }
     }
     return n_docs;
@@ -4075,15 +4076,14 @@ extern "C" int crispembed_rerank_batch(crispembed_context * ctx, const char * qu
         tokens.type_ids.resize(T);
         tokens.attn_mask.resize(T);
 
-        int raw_T = 0;
-        std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, &raw_T);
+        std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, nullptr, ctx->fast_rerank);
         if (raw.empty()) {
             out_scores[d] = 0.0f;
             scored++;
             continue;
         }
 
-        out_scores[d] = crispembed_apply_classifier(ctx, raw.data(), raw_T);
+        out_scores[d] = crispembed_apply_classifier(ctx, raw.data());
         scored++;
     }
     return scored;

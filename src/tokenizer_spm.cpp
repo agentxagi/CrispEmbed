@@ -30,6 +30,7 @@ static size_t utf8_len(unsigned char c) {
 
 bool SentencePieceTokenizer::load(const std::vector<std::string> & vocab, const std::vector<float> & scores, int bos_id,
                                   int eos_id, int unk_id, int pad_id, int max_length) {
+    pieces_.clear();
     id_to_token_ = vocab;
     scores_ = scores;
     token_to_id_.clear();
@@ -52,6 +53,31 @@ bool SentencePieceTokenizer::load(const std::vector<std::string> & vocab, const 
     pad_id_ = pad_id;
     max_length_ = max_length;
     return !vocab.empty();
+}
+
+int SentencePieceTokenizer::piece_child(int node, unsigned char byte) const {
+    int child = pieces_[node].child;
+    while (child && pieces_[child].byte != byte) child = pieces_[child].sibling;
+    return child;
+}
+
+void SentencePieceTokenizer::index_unigram_pieces() {
+    if (bpe_merge_) return;
+    // Index vocabulary bytes only. No query or document survives a call.
+    pieces_.assign(1, PieceNode{}); // root, also the null child
+    for (int id = 0; id < (int)id_to_token_.size(); ++id) {
+        int node = 0;
+        for (unsigned char byte : id_to_token_[id]) {
+            int child = piece_child(node, byte);
+            if (!child) {
+                child = (int)pieces_.size();
+                pieces_.push_back({ 0, pieces_[node].child, -1, byte });
+                pieces_[node].child = child;
+            }
+            node = child;
+        }
+        pieces_[node].token = id; // same last-id-wins rule as token_to_id_
+    }
 }
 
 // HF's normalizer sequence for these models is `Precompiled + Replace`, in
@@ -109,7 +135,16 @@ std::vector<int> SentencePieceTokenizer::tokenize_text(const std::string & text)
 
         // Try all tokens starting at position i
         int max_len = std::min(max_token_len_, n - i);
+        int node = 0;
         for (int len = 1; len <= max_len; len++) {
+            // Walk every byte, including continuation bytes. Only terminal
+            // pieces ending at a UTF-8 boundary may enter the original DP.
+            // A missing edge rules out every longer piece at this start.
+            if (!pieces_.empty()) {
+                node = piece_child(node, (unsigned char)text[i + len - 1]);
+                if (!node) break;
+                if (pieces_[node].token < 0) continue;
+            }
             // Only try lengths that end on UTF-8 character boundaries
             // (avoid splitting mid-character)
             int end = i + len;
@@ -118,11 +153,14 @@ std::vector<int> SentencePieceTokenizer::tokenize_text(const std::string & text)
                 if ((c & 0xC0) == 0x80) continue; // mid-sequence byte
             }
 
-            std::string piece = text.substr(i, len);
-            auto it = token_to_id_.find(piece);
-            if (it == token_to_id_.end()) continue;
-
-            int tid = it->second;
+            int tid;
+            if (pieces_.empty()) {
+                auto it = token_to_id_.find(text.substr(i, len));
+                if (it == token_to_id_.end()) continue;
+                tid = it->second;
+            } else {
+                tid = pieces_[node].token;
+            }
             float score = (tid < (int)scores_.size()) ? scores_[tid] : 0.0f;
             float candidate = best[i] + score;
 

@@ -133,13 +133,17 @@ private:
 };
 
 // SentencePiece-style tokenizer for XLM-RoBERTa models.
-// Uses unigram (greedy longest-match) from vocab + optional scores.
+// Uses Unigram Viterbi segmentation from vocab + optional scores.
 class SentencePieceTokenizer {
 public:
     bool load(const std::vector<std::string> & vocab, const std::vector<float> & scores, int bos_id, int eos_id,
               int unk_id, int pad_id, int max_length = 512);
 
     embed_tokens encode(const std::string & text) const;
+
+    // Optional per-model byte prefix index for Unigram segmentation.
+    // Build after load, before sharing the tokenizer with readers.
+    void index_unigram_pieces();
 
     // Tokenize a sentence pair: <s> text_a </s> text_b </s>, type_ids all 0.
     // With set_pair_double_sep(true): <s> text_a </s></s> text_b </s>, the
@@ -226,6 +230,15 @@ private:
     bool hf_normalize_ = false;     // HF Precompiled/nmt_nfkc charsmap (opt-in per consumer)
     bool siglip_normalize_ = false; // ...wrapped in SigLIP's Lowercase/Strip sequence
     bool pair_double_sep_ = false;  // encode_pair: </s></s> between segments (XLM-R)
+
+    struct PieceNode {
+        int child = 0;
+        int sibling = 0;
+        int token = -1;
+        unsigned char byte = 0;
+    };
+    std::vector<PieceNode> pieces_;
+    int piece_child(int node, unsigned char byte) const;
 
     std::vector<int> tokenize_text(const std::string & text) const; // Unigram / Viterbi
     std::vector<int> tokenize_bpe(const std::string & text) const;  // SentencePiece-BPE merge
