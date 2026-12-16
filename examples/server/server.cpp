@@ -2124,7 +2124,7 @@ int main(int argc, char ** argv) {
             res.set_content("{\"error\": \"missing text field\"}", "application/json");
             return;
         }
-        std::lock_guard<std::mutex> lock(model_mutex);
+        std::lock_guard<server_load::counted_mutex> lock(model_mutex);
         int n_tokens = 0, dim = 0;
         const float * vecs = crispembed_encode_multivec(ctx, text.c_str(), &n_tokens, &dim);
         if (!vecs || n_tokens == 0) {
