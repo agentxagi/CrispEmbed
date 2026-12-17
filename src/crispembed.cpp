@@ -4260,14 +4260,18 @@ static int rerank_scored_batched(crispembed_context * ctx, const char * query,
         if (smart) {
             fim = i + 1;
             int sum_len = (int)toks[pendentes[i]].ids.size();
-            while (fim < pendentes.size() && (int)(fim - i) < grupo) {
-                const int next_len = (int)toks[pendentes[fim]].ids.size();
-                const int new_cnt = (int)(fim - i + 1);
-                const int padded = new_cnt * next_len;
-                const int real = sum_len + next_len;
-                if (padded * 100 > real * 120) break;
-                sum_len = real;
-                fim++;
+            if (sum_len <= 512) {
+                while (fim < pendentes.size() && (int)(fim - i) < grupo) {
+                    const int next_len = (int)toks[pendentes[fim]].ids.size();
+                    if (next_len > 512) break;
+                    const int new_cnt = (int)(fim - i + 1);
+                    const int padded = new_cnt * next_len;
+                    const int real = sum_len + next_len;
+                    if (padded * 100 > real * 120) break;
+                    if (padded > 2560) break;
+                    sum_len = real;
+                    fim++;
+                }
             }
         }
         if (fim - i == 1) {
