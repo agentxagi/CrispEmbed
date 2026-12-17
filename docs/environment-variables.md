@@ -390,7 +390,7 @@ operator candidate has no decoded-quality or release qualification.
 
 <!-- BEGIN GENERATED: tools/list_env_vars.py -->
 
-538 `CRISPEMBED_*` variables and 227 non-prefixed variables. Kind: `on` = `core_env::on` (default off), `off` = `core_env::explicitly_off` (default on, `=0` opts out), `presence` = raw `getenv(X)` truth test (forbidden: `tests/test_env_vars_documented.py` fails on one), `value` = value read via getenv/os.environ, `set` = written by the CLI/orchestrator. Hint = nearest source comment (may be empty).
+541 `CRISPEMBED_*` variables and 227 non-prefixed variables. Kind: `on` = `core_env::on` (default off), `off` = `core_env::explicitly_off` (default on, `=0` opts out), `presence` = raw `getenv(X)` truth test (forbidden: `tests/test_env_vars_documented.py` fails on one), `value` = value read via getenv/os.environ, `set` = written by the CLI/orchestrator. Hint = nearest source comment (may be empty).
 
 ### CLI / server / examples
 
@@ -509,6 +509,7 @@ operator candidate has no decoded-quality or release qualification.
 | `CRISPEMBED_ENCODER_NO_SWA` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_ENCODER_PACKED` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_ENCODER_PACK_MAXTOK` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
+| `CRISPEMBED_ENCODER_QKV_FUSE_QUANT` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_FOO_REF` | value | unset | path | tuning / config | `src/core/env_value.h` | if (const char * ref = core_env::value("CRISPEMBED_FOO_REF")) { ... } |
 | `CRISPEMBED_GGUF_REPARSE` | value | unset | string | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_GPU_PREF_CPU_LEGACY` | value | unset | value | tuning / config | `src/core/gpu_backend_pref.h` |  |
@@ -526,6 +527,8 @@ operator candidate has no decoded-quality or release qualification.
 | `CRISPEMBED_RERANK_BATCH_GROUP` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_BATCH_MASKED` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_BATCH_MIN_DOCS` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |
+| `CRISPEMBED_RERANK_BATCH_SMART` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
+| `CRISPEMBED_RERANK_CLS_LAST_LAYER` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_FAST` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_PACKED` | on | off | bool | default-off experimental / opt-in | `src/crispembed.cpp` |  |
 | `CRISPEMBED_RERANK_PACK_MAXTOK` | value | unset | int | tuning / config | `src/crispembed.cpp` |  |

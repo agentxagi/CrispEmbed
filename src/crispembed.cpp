@@ -273,6 +273,7 @@ struct crispembed_context {
     BPETokenizer bpe_tokenizer;
     bool fast_rerank = false;
     bool encoder_fa_f32 = false;
+    bool rerank_cls_last_layer = false;
     bool use_sentencepiece = false;
     bool use_bpe = false;
     core_gguf::WeightLoad wl;
@@ -333,6 +334,8 @@ struct crispembed_context {
     int reserved_T_sparse = 0;
     int reserved_T_colbert = 0;
     int reserved_T_packed = 0; // packed block-diagonal batch graph (C3)
+    int reserved_T_masked = 0;
+    int reserved_B_masked = 0;
     // Reranker classifier weight cache (avoids 4MB GPU→CPU transfer per call)
     bool rerank_cache_valid = false;
     std::vector<float> rerank_dw; // dense_w [H*H]
@@ -919,6 +922,7 @@ static bool load_model(crispembed_context * ctx, const char * path, gguf_context
     ctx->encoder_fa_f32 = core_env::on("CRISPEMBED_ENCODER_FA_F32");
     if (m.is_reranker) {
         ctx->fast_rerank = core_env::on("CRISPEMBED_RERANK_FAST");
+        ctx->rerank_cls_last_layer = core_env::on("CRISPEMBED_RERANK_CLS_LAST_LAYER");
         if (ctx->fast_rerank && ctx->use_sentencepiece) ctx->sp_tokenizer.index_unigram_pieces();
         const char * desc = m.classifier_2layer ? (m.classifier_ln_w ? "2-layer+LN" : "2-layer") : "1-layer";
         const char * act = m.classifier_dense_gelu ? "gelu" : "tanh";
@@ -935,6 +939,7 @@ static bool load_model(crispembed_context * ctx, const char * path, gguf_context
     // Pre-merge QKV weights into backend buffer (works on CPU + GPU)
     {
         const int H = hp.n_embd;
+        const bool qkv_fuse_quant = core_env::on("CRISPEMBED_ENCODER_QKV_FUSE_QUANT");
         size_t qkv_mem = hp.n_layer * 2 * ggml_tensor_overhead() + 1024;
         ggml_init_params qkv_ip = { qkv_mem, nullptr, true }; // no_alloc
         ctx->qkv_ctx = ggml_init(qkv_ip);
@@ -942,8 +947,16 @@ static bool load_model(crispembed_context * ctx, const char * path, gguf_context
         for (int i = 0; i < hp.n_layer; i++) {
             auto & L = m.layers[i];
             if (!L.q_w || !L.k_w || !L.v_w) continue;
-            if (L.q_w->type != GGML_TYPE_F32) continue; // skip quantized
-            L.qkv_w = ggml_new_tensor_2d(ctx->qkv_ctx, GGML_TYPE_F32, H, 3 * H);
+            const bool can_fuse_f32 =
+                L.q_w->type == GGML_TYPE_F32 && L.k_w->type == GGML_TYPE_F32 && L.v_w->type == GGML_TYPE_F32;
+            const bool can_fuse_q =
+                qkv_fuse_quant && L.q_w->type == L.k_w->type && L.k_w->type == L.v_w->type &&
+                (L.q_w->type == GGML_TYPE_F16 || L.q_w->type == GGML_TYPE_Q8_0) &&
+                L.q_w->ne[0] == H && L.q_w->ne[1] == H &&
+                L.k_w->ne[0] == H && L.k_w->ne[1] == H &&
+                L.v_w->ne[0] == H && L.v_w->ne[1] == H;
+            if (!can_fuse_f32 && !can_fuse_q) continue; // skip quantized
+            L.qkv_w = ggml_new_tensor_2d(ctx->qkv_ctx, L.q_w->type, H, 3 * H);
             // Name the merged tensor so the imatrix collector files its matmul
             // statistics under a stable per-layer key instead of ggml's auto
             // "leaf_N" (which matches nothing at quantize time). The matmul
@@ -958,17 +971,19 @@ static bool load_model(crispembed_context * ctx, const char * path, gguf_context
         ctx->qkv_buf = ggml_backend_alloc_ctx_tensors(ctx->qkv_ctx, ctx->backend);
         if (ctx->qkv_buf) {
             // Copy Q/K/V data into merged tensor
+            std::vector<uint8_t> raw;
             std::vector<float> tmp;
             for (int i = 0; i < hp.n_layer; i++) {
                 auto & L = m.layers[i];
                 if (!L.qkv_w) continue;
-                tmp.resize(H * H);
-                ggml_backend_tensor_get(L.q_w, tmp.data(), 0, H * H * sizeof(float));
-                ggml_backend_tensor_set(L.qkv_w, tmp.data(), 0, H * H * sizeof(float));
-                ggml_backend_tensor_get(L.k_w, tmp.data(), 0, H * H * sizeof(float));
-                ggml_backend_tensor_set(L.qkv_w, tmp.data(), H * H * sizeof(float), H * H * sizeof(float));
-                ggml_backend_tensor_get(L.v_w, tmp.data(), 0, H * H * sizeof(float));
-                ggml_backend_tensor_set(L.qkv_w, tmp.data(), 2 * H * H * sizeof(float), H * H * sizeof(float));
+                const size_t nb = ggml_nbytes(L.q_w);
+                raw.resize(nb);
+                ggml_backend_tensor_get(L.q_w, raw.data(), 0, nb);
+                ggml_backend_tensor_set(L.qkv_w, raw.data(), 0, nb);
+                ggml_backend_tensor_get(L.k_w, raw.data(), 0, nb);
+                ggml_backend_tensor_set(L.qkv_w, raw.data(), nb, nb);
+                ggml_backend_tensor_get(L.v_w, raw.data(), 0, nb);
+                ggml_backend_tensor_set(L.qkv_w, raw.data(), 2 * nb, nb);
                 if (L.qkv_b) {
                     tmp.resize(H);
                     ggml_backend_tensor_get(L.q_b, tmp.data(), 0, H * sizeof(float));
@@ -1119,7 +1134,8 @@ static bool modernbert_swa_enabled(const crispembed_context * ctx) {
 //   the per-batch mask (q->ne[3] % mask->ne[3] == 0) and Metal indexes it per iq3.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 static ggml_cgraph * build_encoder_graph(crispembed_context * ctx, int T, int B = 1, int mode = 0,
-                                         bool packed_mask = false, bool item_mask = false) {
+                                         bool packed_mask = false, bool item_mask = false,
+                                         bool cls_last_layer = false) {
     const auto & m = ctx->model;
     const auto & hp = m.hparams;
     const int H = hp.n_embd;
@@ -1223,9 +1239,20 @@ static ggml_cgraph * build_encoder_graph(crispembed_context * ctx, int T, int B 
         ggml_set_output(cur);
     }
 
+    const bool allow_cls_last =
+        cls_last_layer && mode == 0 && !packed_mask && !m.rel_embd && !rope_pos && !m.rel_attn_bias && !ctx->dump_layers;
+
     for (int il = 0; il < hp.n_layer; il++) {
         const auto & L = m.layers[il];
+        const bool last_cls = allow_cls_last && (il == hp.n_layer - 1) && !L.moe_gate_w;
         ggml_tensor * inp = cur; // save for residual connection
+
+        auto slice_cls = [&](ggml_tensor * t) -> ggml_tensor * {
+            if (B == 1) return ggml_view_2d(gctx, t, H, 1, t->nb[1], 0);
+            ggml_tensor * v = ggml_view_3d(gctx, t, H, 1, B, t->nb[1], (size_t)T * t->nb[1], 0);
+            return ggml_reshape_2d(gctx, ggml_cont(gctx, v), H, B);
+        };
+        ggml_tensor * inp_cls = last_cls ? slice_cls(inp) : nullptr;
 
         // Pre-LN: normalize before attention (ModernBERT)
         if (ctx->pre_ln && L.ln1_w) {
@@ -1236,46 +1263,62 @@ static ggml_cgraph * build_encoder_graph(crispembed_context * ctx, int T, int B 
 
         // QKV projection (fused: 1 matmul + 3 view+cont, or 3 separate matmuls)
         ggml_tensor *Q, *K, *V;
-        if (L.qkv_w) {
-            ggml_tensor * qkv = ggml_mul_mat(gctx, L.qkv_w, cur);
-            if (L.qkv_b) qkv = ggml_add(gctx, qkv, L.qkv_b);
-            Q = ggml_cont(gctx, ggml_view_2d(gctx, qkv, H, TB, 3 * H * sizeof(float), 0));
-            K = ggml_cont(gctx, ggml_view_2d(gctx, qkv, H, TB, 3 * H * sizeof(float), H * sizeof(float)));
-            V = ggml_cont(gctx, ggml_view_2d(gctx, qkv, H, TB, 3 * H * sizeof(float), 2 * H * sizeof(float)));
-        } else {
-            Q = ggml_mul_mat(gctx, L.q_w, cur);
+        if (last_cls) {
+            ggml_tensor * cur_cls = ctx->pre_ln ? slice_cls(cur) : inp_cls;
+            Q = ggml_mul_mat(gctx, L.q_w, cur_cls);
             K = ggml_mul_mat(gctx, L.k_w, cur);
             V = ggml_mul_mat(gctx, L.v_w, cur);
             if (L.q_b) Q = ggml_add(gctx, Q, L.q_b);
             if (L.k_b) K = ggml_add(gctx, K, L.k_b);
             if (L.v_b) V = ggml_add(gctx, V, L.v_b);
-        }
-
-        // Reshape for attention: [H, T*B] → [head_dim, T, n_heads, B]
-        // flash_attn_ext: q[hd, T, nh, B], k[hd, T, nh, B], v[hd, T, nh, B]
-        Q = ggml_reshape_4d(gctx, Q, head_dim, n_heads, T, B);
-        K = ggml_reshape_4d(gctx, K, head_dim, n_heads, T, B);
-        V = ggml_reshape_4d(gctx, V, head_dim, n_heads, T, B);
-
-        // Optional RoPE for encoder models without position embeddings (NomicBERT/ModernBERT)
-        // Apply before permute: Q/K shape is [hd, nh, T, B], RoPE uses ne[2]=T
-        if (rope_pos) {
-            // Per-layer theta: ModernBERT alternates sliding/global attention
-            float layer_theta = ctx->rope_theta;
-            if (ctx->global_attn_every_n > 0 && ctx->rope_theta_global > 0.0f) {
-                bool is_global = (il % ctx->global_attn_every_n == 0);
-                layer_theta = is_global ? ctx->rope_theta_global : ctx->rope_theta;
+            Q = ggml_reshape_4d(gctx, Q, head_dim, n_heads, 1, B);
+            K = ggml_reshape_4d(gctx, K, head_dim, n_heads, T, B);
+            V = ggml_reshape_4d(gctx, V, head_dim, n_heads, T, B);
+            Q = ggml_permute(gctx, Q, 0, 2, 1, 3);
+            K = ggml_permute(gctx, K, 0, 2, 1, 3);
+            V = ggml_permute(gctx, V, 0, 2, 1, 3);
+        } else {
+            if (L.qkv_w) {
+                ggml_tensor * qkv = ggml_mul_mat(gctx, L.qkv_w, cur);
+                if (L.qkv_b) qkv = ggml_add(gctx, qkv, L.qkv_b);
+                Q = ggml_cont(gctx, ggml_view_2d(gctx, qkv, H, TB, 3 * H * sizeof(float), 0));
+                K = ggml_cont(gctx, ggml_view_2d(gctx, qkv, H, TB, 3 * H * sizeof(float), H * sizeof(float)));
+                V = ggml_cont(gctx, ggml_view_2d(gctx, qkv, H, TB, 3 * H * sizeof(float), 2 * H * sizeof(float)));
+            } else {
+                Q = ggml_mul_mat(gctx, L.q_w, cur);
+                K = ggml_mul_mat(gctx, L.k_w, cur);
+                V = ggml_mul_mat(gctx, L.v_w, cur);
+                if (L.q_b) Q = ggml_add(gctx, Q, L.q_b);
+                if (L.k_b) K = ggml_add(gctx, K, L.k_b);
+                if (L.v_b) V = ggml_add(gctx, V, L.v_b);
             }
-            Q = ggml_rope_ext(gctx, Q, rope_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, hp.n_max_tokens, layer_theta,
-                              1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            K = ggml_rope_ext(gctx, K, rope_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, hp.n_max_tokens, layer_theta,
-                              1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        }
 
-        // Permute: [hd, nh, T, B] → [hd, T, nh, B]
-        Q = ggml_permute(gctx, Q, 0, 2, 1, 3);
-        K = ggml_permute(gctx, K, 0, 2, 1, 3);
-        V = ggml_permute(gctx, V, 0, 2, 1, 3);
+            // Reshape for attention: [H, T*B] → [head_dim, T, n_heads, B]
+            // flash_attn_ext: q[hd, T, nh, B], k[hd, T, nh, B], v[hd, T, nh, B]
+            Q = ggml_reshape_4d(gctx, Q, head_dim, n_heads, T, B);
+            K = ggml_reshape_4d(gctx, K, head_dim, n_heads, T, B);
+            V = ggml_reshape_4d(gctx, V, head_dim, n_heads, T, B);
+
+            // Optional RoPE for encoder models without position embeddings (NomicBERT/ModernBERT)
+            // Apply before permute: Q/K shape is [hd, nh, T, B], RoPE uses ne[2]=T
+            if (rope_pos) {
+                // Per-layer theta: ModernBERT alternates sliding/global attention
+                float layer_theta = ctx->rope_theta;
+                if (ctx->global_attn_every_n > 0 && ctx->rope_theta_global > 0.0f) {
+                    bool is_global = (il % ctx->global_attn_every_n == 0);
+                    layer_theta = is_global ? ctx->rope_theta_global : ctx->rope_theta;
+                }
+                Q = ggml_rope_ext(gctx, Q, rope_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, hp.n_max_tokens,
+                                  layer_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                K = ggml_rope_ext(gctx, K, rope_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, hp.n_max_tokens,
+                                  layer_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            }
+
+            // Permute: [hd, nh, T, B] → [hd, T, nh, B]
+            Q = ggml_permute(gctx, Q, 0, 2, 1, 3);
+            K = ggml_permute(gctx, K, 0, 2, 1, 3);
+            V = ggml_permute(gctx, V, 0, 2, 1, 3);
+        }
 
         ggml_tensor * attn;
 
@@ -1374,9 +1417,11 @@ static ggml_cgraph * build_encoder_graph(crispembed_context * ctx, int T, int B 
             if (ctx->encoder_fa_f32) {
                 ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
             }
-            // Result: [hd, nh, T, B] → reshape to [H, T*B]
-            attn = ggml_reshape_2d(gctx, attn, H, TB);
+            // Result: [hd, nh, T, B] → reshape to [H, T*B] (or [H, B] when last_cls)
+            attn = ggml_reshape_2d(gctx, attn, H, last_cls ? B : TB);
         }
+
+        if (last_cls) inp = inp_cls;
 
         attn = ggml_mul_mat(gctx, L.o_w, attn);
         if (L.o_b) attn = ggml_add(gctx, attn, L.o_b);
@@ -2321,19 +2366,23 @@ static std::vector<float> run_encoder_raw(crispembed_context * ctx, const embed_
 
     int T_bucket = bucket_seq_len(T);
     int & reserved = (mode == 1) ? ctx->reserved_T_sparse : (mode == 2) ? ctx->reserved_T_colbert : ctx->reserved_T;
+    const bool use_cls_last = cls_only && ctx->rerank_cls_last_layer && mode == 0;
     debug_encode_stage("run_encoder_raw:start", T, 1, mode);
 
-    const bool need_reserve = ctx->fast_rerank ? (reserved < T_bucket) : (reserved != T_bucket);
+    const bool need_reserve =
+        (ctx->fast_rerank || use_cls_last) ? (reserved < T_bucket) : (reserved != T_bucket);
     if (need_reserve) {
         debug_encode_stage("run_encoder_raw:reserve-build", T_bucket, 1, mode);
-        ggml_cgraph * measure_gf = build_encoder_graph(ctx, T_bucket, 1, mode);
+        ggml_cgraph * measure_gf = build_encoder_graph(ctx, T_bucket, 1, mode, false, false, use_cls_last);
         debug_encode_stage("run_encoder_raw:reserve", T_bucket, 1, mode);
         ggml_backend_sched_reserve(ctx->sched, measure_gf);
         reserved = T_bucket;
+        ctx->reserved_T_masked = 0;
+        ctx->reserved_B_masked = 0;
     }
 
     debug_encode_stage("run_encoder_raw:graph-build", T, 1, mode);
-    ggml_cgraph * gf = build_encoder_graph(ctx, T, 1, mode);
+    ggml_cgraph * gf = build_encoder_graph(ctx, T, 1, mode, false, false, use_cls_last);
     debug_encode_stage("run_encoder_raw:alloc-reset", T, 1, mode);
     ggml_backend_sched_reset(ctx->sched);
     debug_encode_stage("run_encoder_raw:alloc", T, 1, mode);
@@ -3736,7 +3785,7 @@ extern "C" float crispembed_rerank(crispembed_context * ctx, const char * query,
     tokens.type_ids.resize(T);
     tokens.attn_mask.resize(T);
 
-    std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, nullptr, ctx->fast_rerank);
+    std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, nullptr, ctx->fast_rerank || ctx->rerank_cls_last_layer);
     if (raw.empty()) return 0.0f;
 
     return crispembed_apply_classifier(ctx, raw.data());
@@ -3898,8 +3947,24 @@ static std::vector<std::vector<float>> run_encoder_cls_group(
     for (const auto & t : group) T_max = std::max(T_max, (int)t.ids.size());
     if (B == 0 || T_max == 0) return {};
     const size_t TB = (size_t)T_max * B;
+    const bool use_cls_last = ctx->rerank_cls_last_layer;
+    const bool smart = core_env::on("CRISPEMBED_RERANK_BATCH_SMART");
 
-    ggml_cgraph * gf = build_encoder_graph(ctx, T_max, B, 0, /*packed_mask=*/false, /*item_mask=*/true);
+    if (smart) {
+        const int T_bucket = bucket_seq_len(T_max);
+        if (ctx->reserved_T_masked < T_bucket || ctx->reserved_B_masked < B) {
+            const int rT = std::max(ctx->reserved_T_masked, T_bucket);
+            const int rB = std::max(ctx->reserved_B_masked, B);
+            ggml_cgraph * measure_gf =
+                build_encoder_graph(ctx, rT, rB, 0, /*packed_mask=*/false, /*item_mask=*/true, use_cls_last);
+            ggml_backend_sched_reserve(ctx->sched, measure_gf);
+            ctx->reserved_T_masked = rT;
+            ctx->reserved_B_masked = rB;
+            ctx->reserved_T = 0;
+        }
+    }
+
+    ggml_cgraph * gf = build_encoder_graph(ctx, T_max, B, 0, /*packed_mask=*/false, /*item_mask=*/true, use_cls_last);
     ggml_backend_sched_reset(ctx->sched);
     if (!ggml_backend_sched_alloc_graph(ctx->sched, gf)) {
         fprintf(stderr, "crispembed: rerank batch graph alloc failed (B=%d, T=%d)\n", B, T_max);
@@ -3959,7 +4024,14 @@ static std::vector<std::vector<float>> run_encoder_cls_group(
     ggml_tensor * out = graph_tensor_or_log(gf, "encoder_out");
     if (!out) return {};
     std::vector<std::vector<float>> cls(B);
-    if (ctx->fast_rerank) {
+    if (use_cls_last) {
+        std::vector<float> out_buf((size_t)H * B);
+        ggml_backend_tensor_get(out, out_buf.data(), 0, (size_t)H * B * sizeof(float));
+        for (int b = 0; b < B; b++) {
+            const float * slab = out_buf.data() + (size_t)b * H;
+            cls[b].assign(slab, slab + H);
+        }
+    } else if (ctx->fast_rerank) {
         for (int b = 0; b < B; b++) {
             cls[b].resize((size_t)H);
             ggml_backend_tensor_get(out, cls[b].data(), (size_t)b * T_max * H * sizeof(float),
@@ -4181,8 +4253,31 @@ static int rerank_scored_batched(crispembed_context * ctx, const char * query,
     });
 
     const int grupo = rerank_batch_group_size();
-    for (size_t i = 0; i < pendentes.size(); i += (size_t)grupo) {
-        const size_t fim = std::min(pendentes.size(), i + (size_t)grupo);
+    const bool smart = core_env::on("CRISPEMBED_RERANK_BATCH_SMART");
+    size_t i = 0;
+    while (i < pendentes.size()) {
+        size_t fim = std::min(pendentes.size(), i + (size_t)grupo);
+        if (smart) {
+            fim = i + 1;
+            int sum_len = (int)toks[pendentes[i]].ids.size();
+            while (fim < pendentes.size() && (int)(fim - i) < grupo) {
+                const int next_len = (int)toks[pendentes[fim]].ids.size();
+                const int new_cnt = (int)(fim - i + 1);
+                const int padded = new_cnt * next_len;
+                const int real = sum_len + next_len;
+                if (padded * 100 > real * 120) break;
+                sum_len = real;
+                fim++;
+            }
+        }
+        if (fim - i == 1) {
+            const int d = pendentes[i];
+            std::vector<float> raw =
+                run_encoder_raw(ctx, toks[d], 0, nullptr, ctx->fast_rerank || ctx->rerank_cls_last_layer);
+            out_scores[d] = raw.empty() ? 0.0f : crispembed_apply_classifier(ctx, raw.data());
+            i = fim;
+            continue;
+        }
         std::vector<embed_tokens> lote;
         lote.reserve(fim - i);
         for (size_t k = i; k < fim; k++) lote.push_back(toks[pendentes[k]]);
@@ -4191,15 +4286,18 @@ static int rerank_scored_batched(crispembed_context * ctx, const char * query,
         if (cls.size() != lote.size()) {
             for (size_t k = i; k < fim; k++) {
                 const int d = pendentes[k];
-                std::vector<float> raw = run_encoder_raw(ctx, toks[d], 0, nullptr, ctx->fast_rerank);
+                std::vector<float> raw =
+                    run_encoder_raw(ctx, toks[d], 0, nullptr, ctx->fast_rerank || ctx->rerank_cls_last_layer);
                 out_scores[d] = raw.empty() ? 0.0f : crispembed_apply_classifier(ctx, raw.data());
             }
+            i = fim;
             continue;
         }
         for (size_t k = i; k < fim; k++) {
             const int d = pendentes[k];
             out_scores[d] = crispembed_apply_classifier(ctx, cls[k - i].data());
         }
+        i = fim;
     }
     return n_docs;
 }
@@ -4264,7 +4362,7 @@ extern "C" int crispembed_rerank_batch(crispembed_context * ctx, const char * qu
         tokens.type_ids.resize(T);
         tokens.attn_mask.resize(T);
 
-        std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, nullptr, ctx->fast_rerank);
+        std::vector<float> raw = run_encoder_raw(ctx, tokens, 0, nullptr, ctx->fast_rerank || ctx->rerank_cls_last_layer);
         if (raw.empty()) {
             out_scores[d] = 0.0f;
             scored++;
